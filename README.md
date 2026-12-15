@@ -141,7 +141,6 @@ src/                 Tauri crate root
     cec/             HDMI-CEC plugin for the web client
   capabilities/      Tauri permission set
   gen/               Generated schemas and icons
-  ui/                Local splash page
 docker/              Clean-room build images per architecture
 scripts/             Build orchestration
 ```

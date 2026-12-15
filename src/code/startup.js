@@ -29,9 +29,10 @@ window.appStartInfo = Object.assign({
 // TV layout. Only an explicit "tv" counts: empty/auto resolves to the
 // desktop/mobile layout, which runs in a normal window.
 (function () {
-  // Skip the local splash page: its (empty) localStorage is a different origin
-  // from the client's, and reporting "normal" from it would wrongly shrink a
-  // TV-mode window before the remote page even loads.
+  // Only report from the client's own origin: this script runs at the start of
+  // every load, and a different origin (the blank page before the first
+  // navigation, an external site) has an empty localStorage whose "normal"
+  // would wrongly shrink a TV-mode window.
   if (!/\.emby\.media$/.test(location.hostname)) return;
   function send() {
     try {

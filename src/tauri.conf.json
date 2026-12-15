@@ -5,7 +5,7 @@
   "identifier": "tv.emby.theater.tauri",
   "mainBinaryName": "emby-theater",
   "build": {
-    "frontendDist": "./ui"
+    "frontendDist": "http://tv.emby.media/index.html?autostart=false"
   },
   "app": {
     "windows": [],

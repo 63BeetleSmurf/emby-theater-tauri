@@ -14,7 +14,7 @@ mod power;
 
 use std::fs;
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{webview::Color, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use assets::response_for;
 use platform::{
@@ -31,11 +31,11 @@ use platform::{
 /// exposes no mixed-content setting.
 const EMBY_URL: &str = "http://tv.emby.media/index.html?autostart=false";
 
-/// Return the Emby application URL so the frontend (or other code) can use it.
-#[tauri::command]
-fn emby_url() -> String {
-    EMBY_URL.to_string()
-}
+/// Window and webview background: the grey (#1c1c1c) the Emby dark theme
+/// paints its pages with, so the client appears to load on a blacked-out
+/// screen instead of a white flash. Keep in sync with `theme-embytheater-*`
+/// backgrounds used by the web client.
+const BACKGROUND_COLOR: Color = Color(0x1c, 0x1c, 0x1c, 0xff);
 
 #[tauri::command]
 async fn discover_servers() -> Vec<serde_json::Value> {
@@ -180,7 +180,6 @@ pub fn run() {
     apply_appimage_workarounds();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            emby_url,
             discover_servers,
             wake_on_lan,
             quit_app,
@@ -250,22 +249,23 @@ pub fn run() {
             let start_info =
                 assets::startup_script(&version, &did, &device_name, is_raspberry_pi());
 
+            let emby = tauri::Url::parse(EMBY_URL).map_err(tauri::Error::InvalidUrl)?;
             let builder = WebviewWindowBuilder::new(
                 app,
                 "main",
-                // Local splash (ui/index.html, a circular progress ring)
-                // navigates to EMBY_URL via the emby_url command. The
-                // webview keeps painting the splash until the remote document
-                // commits, covering the initial network fetch; Emby's own
-                // splash then takes over. WebKit re-runs the injected
-                // appStartInfo script on that navigation.
-                WebviewUrl::App("index.html".into()),
+                // The remote client directly, with no local splash page in
+                // between: the webview paints BACKGROUND_COLOR over the
+                // initial network fetch until the document commits, then
+                // Emby's own splash takes over. WebKit runs the injected
+                // appStartInfo script at the start of that load.
+                WebviewUrl::External(emby),
             )
             .title("Emby Theater")
             .inner_size(1280.0, 720.0)
             .min_inner_size(960.0, 540.0)
             .center()
             .fullscreen(fullscreen)
+            .background_color(BACKGROUND_COLOR)
             .initialization_script(&start_info);
             let window = builder.build()?;
 
