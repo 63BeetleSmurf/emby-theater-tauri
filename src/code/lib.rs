@@ -31,11 +31,11 @@ use platform::{
 /// exposes no mixed-content setting.
 const EMBY_URL: &str = "http://tv.emby.media/index.html?autostart=false";
 
-/// Window and webview background: the grey (#1c1c1c) the Emby dark theme
-/// paints its pages with, so the client appears to load on a blacked-out
-/// screen instead of a white flash. Keep in sync with `theme-embytheater-*`
-/// backgrounds used by the web client.
-const BACKGROUND_COLOR: Color = Color(0x1c, 0x1c, 0x1c, 0xff);
+/// Window and webview background: the dark grey (#1e1e1e) the Emby theme paints
+/// its pages with, so the client appears to load on a blacked-out screen instead
+/// of a white flash. Keep in sync with the page backgrounds of the
+/// `theme-embytheater-*` themes used by the web client.
+const BACKGROUND_COLOR: Color = Color(0x1e, 0x1e, 0x1e, 0xff);
 
 #[tauri::command]
 async fn discover_servers() -> Vec<serde_json::Value> {
