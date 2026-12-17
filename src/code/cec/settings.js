@@ -14,6 +14,33 @@ define([
     return false;
   }
   function renderSettings(view) {
+    // Enabled state lives on the native side (cec.json, read before the
+    // reader thread starts) rather than appSettings, so a disabled toggle
+    // takes effect before the web client loads.
+    var enabledSel = view.querySelector(".cecEnabled");
+    enabledSel.value = "true";
+    enabledSel.__touched = false;
+    if (!enabledSel.__changeBound) {
+      enabledSel.__changeBound = true;
+      enabledSel.addEventListener("change", function () {
+        enabledSel.__touched = true;
+      });
+    }
+    view.__cecEnabled = null;
+    try {
+      window.__TAURI_INTERNALS__.invoke("cec_enabled").then(
+        function (enabled) {
+          var loaded = enabled ? "true" : "false";
+          if (!enabledSel.__touched) enabledSel.value = loaded;
+          view.__cecEnabled = loaded;
+        },
+        function () {
+          view.__cecEnabled = enabledSel.value;
+        }
+      );
+    } catch (e) {
+      view.__cecEnabled = enabledSel.value;
+    }
     view.querySelector(".hdmiPort").value = appSettings.get("cec-hdmiport") || "";
     // Populate the adapter select from the native probe (Auto + one option
     // per /dev/cecN, flagged when nothing is plugged into that port).
@@ -37,6 +64,19 @@ define([
     } catch (e) {}
   }
   function saveSettings(view) {
+    var enabledSel = view.querySelector(".cecEnabled");
+    var enabledValue = enabledSel.value === "false" ? "false" : "true";
+    if (
+      view.__cecEnabled !== enabledValue &&
+      (view.__cecEnabled !== null || enabledSel.__touched)
+    ) {
+      view.__cecEnabled = enabledValue;
+      try {
+        window.__TAURI_INTERNALS__.invoke("cec_set_enabled", {
+          enabled: enabledValue === "true",
+        });
+      } catch (e) {}
+    }
     var port = view.querySelector(".hdmiPort").value;
     if ((appSettings.get("cec-hdmiport") || "") !== port) {
       appSettings.set("cec-hdmiport", port);

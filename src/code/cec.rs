@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// CEC keypress queue: filled by the reader thread, drained by the page's
@@ -52,6 +52,21 @@ fn cec_command(code: u8) -> Option<&'static str> {
     })
 }
 
+/// Whether HDMI-CEC is enabled. Defaults to true; the persisted value is
+/// loaded before the reader thread is spawned so a disabled setting never
+/// briefly grabs the adapter at startup.
+fn cec_enabled() -> &'static Mutex<bool> {
+    static ENABLED: OnceLock<Mutex<bool>> = OnceLock::new();
+    ENABLED.get_or_init(|| Mutex::new(true))
+}
+
+/// Wakes the reader loop when the enabled state changes, so toggling takes
+/// effect without waiting out its retry sleep.
+fn cec_wake() -> &'static Condvar {
+    static WAKE: OnceLock<Condvar> = OnceLock::new();
+    WAKE.get_or_init(Condvar::new)
+}
+
 /// The HDMI port (physical address first octet) the user selected on the
 /// plugin's settings page; None = auto.
 fn cec_hdmi_port() -> &'static Mutex<Option<String>> {
@@ -73,6 +88,48 @@ fn cec_device() -> &'static Mutex<Option<String>> {
     DEVICE.get_or_init(Default::default)
 }
 
+/// Whether HDMI-CEC is currently enabled.
+pub(crate) fn enabled() -> bool {
+    *cec_enabled().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Kill the running cec-client (if any); the reader loop reaps it after its
+/// stdout closes.
+fn kill_child() {
+    if let Some(child) = cec_child()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        let _ = child.kill();
+    }
+}
+
+/// Enable or disable the native CEC reader. Disabling kills cec-client so the
+/// adapter is released for another CEC client (e.g. a remote-key mapper).
+pub(crate) fn set_enabled(enabled: bool) {
+    let changed = {
+        let mut g = cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *g != enabled;
+        *g = enabled;
+        if changed {
+            // Serialize with reader enqueueing (which takes enabled, then
+            // queue) so no keypress can land after this clear while disabled.
+            cec_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        changed
+    };
+    if changed {
+        if !enabled {
+            kill_child();
+        }
+        cec_wake().notify_all();
+    }
+}
+
 /// Called by the CEC plugin settings page (and at startup) with the chosen
 /// adapter (""/None = auto). Restarts cec-client on change.
 pub(crate) fn set_device(device: Option<String>) {
@@ -84,13 +141,8 @@ pub(crate) fn set_device(device: Option<String>) {
         changed
     };
     if changed {
-        if let Some(child) = cec_child()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            let _ = child.kill();
-        }
+        kill_child();
+        cec_wake().notify_all();
     }
 }
 
@@ -105,13 +157,8 @@ pub(crate) fn set_hdmi_port(port: Option<String>) {
         changed
     };
     if changed {
-        if let Some(child) = cec_child()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            let _ = child.kill();
-        }
+        kill_child();
+        cec_wake().notify_all();
     }
 }
 
@@ -208,12 +255,29 @@ fn pick_cec_adapter() -> Option<String> {
         .find(|d| matches!(probe_cec_adapter(d), CecProbe::Connected))
 }
 
+/// Sleep up to `dur`, returning immediately if the state is disabled or the
+/// reader is notified (toggle or adapter/port change).
+fn sleep_enabled(dur: Duration) {
+    let guard = cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        let _ = cec_wake().wait_timeout(guard, dur);
+    }
+}
+
 /// Run cec-client as a playback device and queue the UI commands the TV
 /// forwards from its remote. Restarts the client if it exits and retries
 /// periodically when no adapter is present, so plugging one in later works
-/// without relaunching.
+/// without relaunching. Parks while HDMI-CEC is disabled, leaving the adapter
+/// free for other CEC clients; toggling enabled starts or stops it promptly.
 pub(crate) fn reader_loop() {
     loop {
+        // Park while disabled, leaving the adapter free for other clients.
+        {
+            let mut g = cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                g = cec_wake().wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         let port = cec_hdmi_port()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -240,20 +304,34 @@ pub(crate) fn reader_loop() {
             // Physical address N.0.0.0 = the TV's HDMI input N.
             builder.arg("-p").arg(p);
         }
+        // Re-check enabled under the lock around spawn/store: a disable arriving
+        // after this sees the stored child and kills it, rather than racing it.
+        let enabled_guard = cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
+        if !*enabled_guard {
+            continue;
+        }
         match builder.spawn() {
             Ok(mut child) => {
                 let started = Instant::now();
                 let stdin = child.stdin.take();
                 let out = child.stdout.take();
                 *cec_child().lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                drop(enabled_guard);
                 if let Some(out) = out {
                     for line in BufReader::new(out).lines() {
                         let Ok(line) = line else { break };
                         if let Some(cmd) = parse_cec_line(&line) {
-                            cec_queue()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_back(cmd.to_string());
+                            // Keep the enabled lock through enqueueing. A
+                            // concurrent disable either clears this key after
+                            // it lands, or prevents it from being queued.
+                            let enabled_guard =
+                                cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
+                            if *enabled_guard {
+                                cec_queue()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back(cmd.to_string());
+                            }
                         }
                     }
                 }
@@ -269,9 +347,12 @@ pub(crate) fn reader_loop() {
                 // Exited almost immediately: no adapter -> back off; otherwise
                 // (e.g. killed for a port change) restart quickly.
                 let backoff = started.elapsed() < Duration::from_secs(3);
-                std::thread::sleep(Duration::from_secs(if backoff { 30 } else { 2 }));
+                sleep_enabled(Duration::from_secs(if backoff { 30 } else { 2 }));
             }
-            Err(_) => std::thread::sleep(Duration::from_secs(30)),
+            Err(_) => {
+                drop(enabled_guard);
+                sleep_enabled(Duration::from_secs(30));
+            }
         }
     }
 }
@@ -303,6 +384,12 @@ pub(crate) fn parse_cec_line(line: &str) -> Option<&'static str> {
 
 /// Drain queued CEC keypresses for the page plugin.
 pub(crate) fn poll() -> Vec<String> {
+    // Keep the same enabled -> queue lock order as set_enabled and enqueue.
+    let enabled_guard = cec_enabled().lock().unwrap_or_else(|e| e.into_inner());
     let mut q = cec_queue().lock().unwrap_or_else(|e| e.into_inner());
+    if !*enabled_guard {
+        q.clear();
+        return Vec::new();
+    }
     q.drain(..).collect()
 }
